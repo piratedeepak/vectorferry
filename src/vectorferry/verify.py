@@ -1,9 +1,11 @@
 """Prove a copy is complete and correct.
 
 1. Counts match.
-2. Checksums: every source record exists in the sink with the same checksum. Checksums
-   are recomputed from the data on both sides, never read from the sink's stored column,
-   so corruption on the way in is caught.
+2. Checksums: every source record exists in the sink with the same content checksum (id,
+   document, metadata) and the same vector to three float32 steps. Both are recomputed from
+   the data on both sides, never read from the sink's stored column, so corruption on the
+   way in is caught. The vector is compared by value because a store that keeps vectors
+   normalized (Chroma with cosine) returns them up to one step off what was written.
 3. Similarity measure: for sample queries, the sink's *exact* top-k is re-scored locally
    with the *source's* measure. It must come back in order, and no result the source
    returns may be closer than the sink's k-th exact result. A wrong mapping (say cosine
@@ -28,7 +30,7 @@ import numpy as np
 
 from .connectors.base import Sink, Source
 from .core.distance import distances
-from .core.hashing import record_hash
+from .core.hashing import same_record
 from .core.model import CollectionSpec, Record
 from .engine.events import Emit, Event, noop
 
@@ -114,7 +116,7 @@ def verify_collection(
                 if other is None:
                     rep.missing_total += 1
                     _add(rep.missing, r.id)
-                elif record_hash(other) != record_hash(r):
+                elif not same_record(other, r):
                     rep.mismatched_total += 1
                     _add(rep.mismatched, r.id)
             rep.checked += len(batch.records)

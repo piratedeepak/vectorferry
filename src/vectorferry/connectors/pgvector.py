@@ -237,6 +237,13 @@ class PgvectorSink(Sink):
             ).fetchall()
         return [r[0] for r in rows]
 
+    def ids(self, spec: CollectionSpec) -> list[str]:
+        with self._conn.transaction():
+            rows = self._conn.execute(
+                sql.SQL("SELECT id FROM {t}").format(t=self._ident(spec))
+            ).fetchall()
+        return [r[0] for r in rows]
+
     def stored_hashes(self, spec: CollectionSpec) -> dict[str, int]:
         """id -> stored checksum, for sync."""
         with self._conn.transaction():

@@ -92,7 +92,8 @@ vf import --from ./backup --to postgresql://...
 Useful options: `-c/--collection` (repeatable), `--table-prefix` (default `vf_`),
 `--table-map docs=my_docs`, `--pg-schema`, `--batch-size`, `--no-index`, `--restart`.
 For Chroma 0.6+ use `--tenant` and `--database`; for auth, set the `VF_CHROMA_TOKEN`
-environment variable.
+environment variable. It is sent as a bearer token. If your server expects the
+`X-Chroma-Token` header, also set `VF_CHROMA_TOKEN_HEADER=X-Chroma-Token`.
 
 ## What lands in Postgres
 
@@ -113,12 +114,70 @@ id text PRIMARY KEY, embedding vector(<dim>), document text, metadata jsonb, _vf
   search), with a warning.
 - **Metadata** becomes `jsonb`, so `WHERE metadata->>'source' = 'faq'` just works.
 
+## Many small collections: the shared layout
+
+One table and one HNSW index per collection is the right shape for a few large
+collections. With thousands of small ones that are always searched inside one collection,
+it means thousands of tables and indexes. `--layout shared` writes everything into one
+table instead:
+
+```sql
+vector_collections (id uuid, org_id text, name text, metadata jsonb, dimension int, write_seq bigint)
+vector_records     (collection_id uuid, id text, embedding vector, document text, metadata jsonb,
+                    content_hash bytea, vector_hash bytea, seq bigint)  -- hash-partitioned by collection
+```
+
+The vector is kept inside the row and there is no vector index: a search sorts one
+collection's rows by exact distance, so recall is 1.0. That is fast while a collection
+has tens of thousands of records, not millions. Vectors can have up to 1536 dimensions.
+
+```bash
+# One Chroma database -> one namespace (org_id)
+vf copy --from chroma://localhost:8000 --database acme --to postgresql://... --layout shared
+
+# Every database of the tenant, each under its own namespace
+vf copy --from chroma://localhost:8000 --to postgresql://... --layout shared --all-databases
+```
+
+`--namespace` names the namespace yourself, and `--namespace-strip-prefix db_` turns a
+database called `db_acme` into the namespace `acme`. The collection keeps Chroma's id
+and metadata. NUL bytes, which Postgres text cannot hold, are removed from documents and
+metadata; `vf verify` and `vf sync` compare on the same NUL-free text.
+
+## Moving while the application keeps writing
+
+A copy of a database that is still taking writes is out of date the moment it ends.
+`vf sync` closes the gap, and can be run as often as you like:
+
+```bash
+vf sync --from chroma://localhost:8000 --to postgresql://... --layout shared --passes 2
+vf status --to postgresql://...        # exit code 0 once every collection is moved
+```
+
+One pass reads every record of the source, writes the ones the target is missing or holds
+differently, and deletes the ones the source no longer has. A collection counts as moved
+after two passes in a row that found nothing to do; `vf status` shows the run of clean
+passes per collection. `--dry-run` only reports.
+
+If your application writes to both stores during the move:
+
+- `vf copy --if-absent` never overwrites a record the target already has, so an old copy
+  cannot replace what the application wrote a moment ago.
+- A repair is refused when someone else wrote to the collection after `vf sync` compared
+  it (the `write_seq` counter); the page is compared again.
+- A record the target has and the scan did not see is looked up in the source once more
+  before it is deleted.
+
+Vectors are compared by value, to three float32 steps. Chroma returns cosine vectors up to
+one step away from what was written, so a target the application wrote itself would never
+match bit for bit.
+
 ## How verification works
 
 | Check | Pass rule |
 |---|---|
 | Counts | equal |
-| Checksums | every record's id, vector (float32), document and metadata re-hashed on **both** sides. Nothing is trusted from what was written. |
+| Checksums | every record's id, document and metadata re-hashed on **both** sides, and the vectors compared value by value. Nothing is trusted from what was written. |
 | Similarity measure | for sample queries, pgvector's *exact* top-k is re-scored with Chroma's measure. It must come back in order, and nothing Chroma returns may be closer. A cosine↔l2 mix-up fails immediately. |
 | Index recall | pgvector's HNSW against its own exact search: ≥ `--min-recall` (0.95), or no worse than Chroma's own recall |
 

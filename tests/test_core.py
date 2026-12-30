@@ -1,10 +1,16 @@
 import numpy as np
 import pytest
 
-from vectorferry.connectors.chroma import _metric_of
+from vectorferry.connectors.chroma import ChromaSource, _metric_of
 from vectorferry.core.arrow import from_table, to_table
 from vectorferry.core.distance import distances
-from vectorferry.core.hashing import record_hash
+from vectorferry.core.hashing import (
+    content_hash,
+    record_hash,
+    same_record,
+    same_vector,
+    vector_hash,
+)
 from vectorferry.core.model import CollectionSpec, Metric, Record
 from vectorferry.mapping import MappingError, check_record, index_plan, table_name
 from vectorferry.snapshot import SnapshotSource, export_snapshot
@@ -254,3 +260,90 @@ def test_snapshot_detects_corrupt_file(tmp_path):
     part.write_bytes(part.read_bytes()[:-10] + b"0123456789")
     with pytest.raises(ValueError, match="corrupt"):
         SnapshotSource(snap.root)
+
+
+# -- two-part checksum ---------------------------------------------------------------------------
+
+# Fixed digests. An application that writes the shared layout itself computes the same two
+# hashes and asserts these same values in its own tests; change one side and a test fails.
+HASH_VECTORS = [
+    (
+        ("a", "hello", {"file_id": "f1", "page": 3, "ok": True, "score": 0.5}),
+        "4aff546b87997558e2865d8952ae12925325b1de69eadf05d827e87e3b05b006",
+    ),
+    (
+        ("b\x00c", "nul\x00inside ünïcödé ✓", {"k\x00": "v\x00"}),
+        "1a26103cf94cc348df381b43c364fae9dc8c5b29aa2c84c1677cb63c360452fc",
+    ),
+    (("c", None, None), "b932ccef12882c927f7084490c93e468130b89e5f0fa556dd6811ce09ab758b7"),
+    (("c", "", {}), "96dc59d52951909ae8968c6f3cdb56337e9f3c0fda0c8131b52464d459edb0f1"),
+]
+
+
+@pytest.mark.parametrize("args, digest", HASH_VECTORS)
+def test_content_hash_fixed_digests(args, digest):
+    assert content_hash(*args).hex() == digest
+
+
+def test_vector_hash_fixed_digest():
+    digest = "650c29c48b7ddc1bdda980dfbc67ff036130e5d6690261312459c9d49d19ed51"
+    assert vector_hash([0.1, -0.25, 3.0, 1e-7]).hex() == digest
+    assert vector_hash(np.asarray([0.1, -0.25, 3.0, 1e-7], dtype=np.float32)).hex() == digest
+
+
+def test_content_hash_ignores_nul_bytes_and_empty_metadata():
+    assert content_hash("a\x00", "d\x00oc", {"k": "v\x00"}) == content_hash("a", "doc", {"k": "v"})
+    assert content_hash("a", "doc", None) == content_hash("a", "doc", {})
+    assert content_hash("a", None, {}) != content_hash("a", "", {})
+
+
+def test_same_vector_allows_float32_steps_only():
+    v = np.random.default_rng(0).normal(size=1536).astype(np.float32)
+    one_step = np.nextafter(v, np.float32(np.inf))
+    assert vector_hash(v) != vector_hash(one_step)
+    assert same_vector(v, one_step)
+    assert same_vector(v, np.nextafter(one_step, np.float32(np.inf)))
+    assert not same_vector(v, v * np.float32(1.00001))
+    assert not same_vector(v, v[:-1])
+    changed = v.copy()
+    changed[7] += np.float32(1e-3)
+    assert not same_vector(v, changed)
+
+
+def test_same_record_is_content_and_vector():
+    a = rec("a", meta={"x": 1})
+    assert same_record(a, rec("a", meta={"x": 1}))
+    assert same_record(rec("a", doc="d\x00"), rec("a", doc="d"))
+    assert not same_record(a, rec("a", meta={"x": 2}))
+    assert not same_record(a, rec("a", v=(0.1, 0.2, 0.4), meta={"x": 1}))
+
+
+# -- chroma auth ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "header, sent",
+    [
+        ("Authorization", "Bearer s3cret"),
+        ("X-Chroma-Token", "s3cret"),
+        ("x-chroma-token", "s3cret"),
+    ],
+)
+def test_chroma_token_header(monkeypatch, header, sent):
+    monkeypatch.setattr(ChromaSource, "_detect_api", lambda self: "v2")
+    src = ChromaSource("http://localhost:1", token="s3cret", token_header=header)
+    assert src._http.headers[header] == sent
+    assert "s3cret" not in src.uri
+
+
+def test_chroma_no_token_sends_no_auth_header(monkeypatch):
+    monkeypatch.setattr(ChromaSource, "_detect_api", lambda self: "v2")
+    src = ChromaSource("http://localhost:1")
+    assert "authorization" not in src._http.headers
+    assert "x-chroma-token" not in src._http.headers
+
+
+def test_chroma_database_name_is_escaped_in_the_path(monkeypatch):
+    monkeypatch.setattr(ChromaSource, "_detect_api", lambda self: "v2")
+    src = ChromaSource("http://localhost:1", database="db:one/two")
+    assert src._collections_path().endswith("/databases/db%3Aone%2Ftwo/collections")

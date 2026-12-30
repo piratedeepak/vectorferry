@@ -64,6 +64,10 @@ class Sink(ABC):
     @abstractmethod
     def fetch(self, spec: CollectionSpec, ids: list[str]) -> list[Record]: ...
 
+    def ids(self, spec: CollectionSpec) -> list[str]:
+        """Every stored id of the collection. `sync` needs it to find records the source lost."""
+        raise NotImplementedError(f"{type(self).__name__} cannot list ids")
+
     @abstractmethod
     def query(
         self, spec: CollectionSpec, vector: list[float], k: int, *, exact: bool = False
