@@ -8,6 +8,16 @@ authors = [
     { name = "Deepak", email = "deepak.sharma.98@outlook.com" }
 ]
 requires-python = ">=3.11"
+keywords = ["vector-database", "chromadb", "pgvector", "postgres", "embeddings", "migration", "rag"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+]
 dependencies = [
     "httpx>=0.27",
     "numpy>=1.26",
@@ -18,6 +28,11 @@ dependencies = [
     "typer>=0.12",
     "rich>=13",
 ]
+
+[project.urls]
+Repository = "https://github.com/piratedeepak/vectorferry"
+Issues = "https://github.com/piratedeepak/vectorferry/issues"
+Changelog = "https://github.com/piratedeepak/vectorferry/blob/main/CHANGELOG.md"
 
 [project.scripts]
 vf = "vectorferry.cli:app"

@@ -1,0 +1,20 @@
+name: release
+# Pushing a tag like v0.1.0 builds the package and publishes it to PyPI.
+# One-time set-up on pypi.org: add this repository and this workflow file as a trusted
+# publisher for the project "vectorferry", with the environment name "pypi".
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - run: uv publish

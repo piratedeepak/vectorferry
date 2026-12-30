@@ -1,0 +1,44 @@
+name: Bug report
+description: A copy, verify, export or import that failed or gave a wrong result
+labels: [bug]
+body:
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The vf command you ran. Remove passwords and tokens.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: What it printed. For a failed verify, attach the JSON from --report.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Source database and version
+      placeholder: Chroma server 0.5.23
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target database and version
+      placeholder: Postgres 16.4, pgvector 0.8.0
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: vectorferry version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead

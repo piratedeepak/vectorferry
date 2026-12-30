@@ -1,0 +1,33 @@
+name: Database request
+description: Ask for a new source or target database, or a new direction
+labels: [connector]
+body:
+  - type: input
+    id: database
+    attributes:
+      label: Database and version
+      placeholder: Qdrant 1.12
+    validations:
+      required: true
+  - type: dropdown
+    id: direction
+    attributes:
+      label: You want to
+      options:
+        - read from it (source)
+        - write to it (target)
+        - both
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: Your data
+      description: Roughly how many collections and records, how many dimensions, which similarity measure.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Help
+      options:
+        - label: I can test a branch against my data
+        - label: I would like to write the connector
