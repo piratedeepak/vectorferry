@@ -10,13 +10,14 @@ simple and stable enough to support both families from one tool:
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
 
 from ..core.model import Batch, CollectionSpec, HnswParams, Metric, Record
-from .base import Source
+from .base import ScanDisturbed, Source
 
 _INCLUDE = ["embeddings", "documents", "metadatas"]
 
@@ -122,10 +123,23 @@ class ChromaSource(Source):
         return int(self._call("GET", f"{self._col(spec)}/count"))
 
     def scan(self, spec: CollectionSpec, cursor: str | None, batch_size: int) -> Batch:
-        offset = int(cursor or 0)
-        body = {"limit": batch_size, "offset": offset, "include": _INCLUDE}
+        # Chroma pages by position. A record deleted before the current position moves every
+        # later record one place down, and the next page would skip one without a word. So
+        # each page starts one record early and checks that this record is still the last
+        # one of the page before.
+        offset, anchor = _read_cursor(cursor)
+        lead = 1 if anchor is not None and offset > 0 else 0
+        body = {"limit": batch_size + lead, "offset": offset - lead, "include": _INCLUDE}
         records = _records(self._call("POST", f"{self._col(spec)}/get", json=body))
-        nxt = str(offset + len(records)) if len(records) == batch_size else None
+        if lead:
+            if not records or records[0].id != anchor:
+                raise ScanDisturbed(
+                    f"{spec.name}: records before position {offset} were deleted during the scan"
+                )
+            records = records[1:]
+        nxt = None
+        if len(records) == batch_size:
+            nxt = json.dumps([offset + len(records), records[-1].id])
         return Batch(records=records, next_cursor=nxt)
 
     def fetch(self, spec: CollectionSpec, ids: list[str]) -> list[Record]:
@@ -140,6 +154,17 @@ class ChromaSource(Source):
 
     def close(self) -> None:
         self._http.close()
+
+
+def _read_cursor(cursor: str | None) -> tuple[int, str | None]:
+    """A cursor is [position, id of the last record read]. A bare number, which older resume
+    files hold, is a position without that check."""
+    if not cursor:
+        return 0, None
+    value = json.loads(cursor)
+    if isinstance(value, list):
+        return int(value[0]), value[1]
+    return int(value), None
 
 
 def _hnsw_of(c: dict[str, Any]) -> HnswParams:

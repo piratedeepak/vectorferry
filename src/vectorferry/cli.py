@@ -101,29 +101,59 @@ def _jobs(
                 "--if-absent, --namespace and --namespace-strip-prefix need --layout shared"
             )
         source = open_source(src, tenant=tenant, database=database)
-        yield source, open_sink(dst, **sink_kw)
-        source.close()
+        sink = open_sink(dst, **sink_kw)
+        try:
+            yield source, sink
+        finally:
+            source.close()
+            sink.close()
         return
     if all_databases and namespace:
         raise typer.BadParameter("--namespace names one namespace; --all-databases makes many")
     databases = [database]
     if all_databases:
         probe = open_source(src, tenant=tenant, database=database)
-        if not hasattr(probe, "list_databases"):
-            raise typer.BadParameter("--all-databases needs a chroma:// source")
-        databases = probe.list_databases()
-        probe.close()
+        try:
+            if not hasattr(probe, "list_databases"):
+                raise typer.BadParameter("--all-databases needs a chroma:// source")
+            databases = probe.list_databases()
+        finally:
+            probe.close()
+    namespaces = {db: namespace or db.removeprefix(strip_prefix) for db in databases}
+    _check_namespaces(namespaces)
     sink = None
-    for db in databases:
-        ns = namespace or db.removeprefix(strip_prefix)
-        sink = (
-            sink.with_namespace(ns)
-            if sink
-            else open_sink(dst, layout="shared", namespace=ns, if_absent=if_absent)
-        )
-        source = open_source(src, tenant=tenant, database=db)
-        yield source, sink
-        source.close()
+    try:
+        for db, ns in namespaces.items():
+            sink = (
+                sink.with_namespace(ns)
+                if sink
+                else open_sink(dst, layout="shared", namespace=ns, if_absent=if_absent)
+            )
+            source = open_source(src, tenant=tenant, database=db)
+            try:
+                yield source, sink
+            finally:
+                source.close()
+    finally:
+        if sink:
+            sink.close()
+
+
+def _check_namespaces(namespaces: dict[str, str]) -> None:
+    """Two databases under one namespace would merge their collections, and every sync of
+    one would delete the other's records as extras."""
+    empty = [db for db, ns in namespaces.items() if not ns]
+    if empty:
+        raise typer.BadParameter(f"database {empty[0]!r} would get an empty namespace")
+    by_namespace: dict[str, list[str]] = {}
+    for db, ns in namespaces.items():
+        by_namespace.setdefault(ns, []).append(db)
+    for ns, dbs in by_namespace.items():
+        if len(dbs) > 1:
+            raise typer.BadParameter(
+                f"databases {', '.join(map(repr, dbs))} would all be written under the "
+                f"namespace {ns!r}"
+            )
 
 
 def _table_map(items: list[str] | None) -> dict[str, str]:
@@ -344,10 +374,10 @@ def _verify(
         console.print(t)
     passed = sum(r.ok for r in reports)
     console.print(f"verify {source.uri}: {passed} of {len(reports)} collection(s) OK")
-    if report:
-        _append_json(
-            report,
-            (
+    if report is not None:
+        report.extend(
+            {"source": source.uri, **row}
+            for row in (
                 [
                     {
                         "collection": r.collection,
@@ -367,17 +397,16 @@ def _verify(
                     }
                     for r in reports
                 ]
-            ),
-            source.uri,
+            )
         )
     return passed == len(reports)
 
 
-def _append_json(path: Path, rows: list[dict], source_uri: str) -> None:
-    """One report file for the whole run, also when the run covers many databases."""
-    path = Path(path)
-    have = json.loads(path.read_text()) if path.exists() and path.stat().st_size else []
-    path.write_text(json.dumps(have + [{"source": source_uri, **row} for row in rows], indent=2))
+def _write_report(path: Path | None, rows: list[dict]) -> None:
+    """One file for the whole run, also when the run covers many databases."""
+    if path:
+        path.write_text(json.dumps(rows, indent=2))
+        console.print(f"report written to {path}")
 
 
 @app.command()
@@ -404,8 +433,7 @@ def verify(
     namespace_strip_prefix: StripPrefix = "",
 ) -> None:
     """Prove the target matches the source: counts, checksums, search results. Exit 1 if not."""
-    if report and report.exists():
-        report.unlink()
+    rows: list[dict] = []
     failed = False
     for source, sink in _jobs(
         src,
@@ -429,11 +457,10 @@ def verify(
             k=k,
             min_recall=min_recall,
             checksums=checksums,
-            report=report,
+            report=rows,
             hide_done=all_databases,
         )
-    if report:
-        console.print(f"report written to {report}")
+    _write_report(report, rows)
     if failed:
         raise typer.Exit(1)
 
@@ -464,8 +491,7 @@ def sync(
     """Make the target equal to the source again: write what is missing or different, delete
     what the source no longer has. Safe while the source takes writes. Exit 1 if the last
     pass still found differences."""
-    if report and report.exists():
-        report.unlink()
+    rows: list[dict] = []
     last: list[tuple[str, SyncReport]] = []
     orphans: list[str] = []
     for n in range(1, passes + 1):
@@ -500,9 +526,9 @@ def sync(
                     for c in sink.status(sink.namespace)
                     if c.name not in names
                 ]
-            if report:
-                _append_json(
-                    report,
+            rows.extend(
+                {"source": source.uri, **row}
+                for row in (
                     [
                         {
                             "pass": n,
@@ -520,13 +546,12 @@ def sync(
                             "ids": r.ids,
                         }
                         for r in reports
-                    ],
-                    source.uri,
+                    ]
                 )
+            )
             last += [(source.uri, r) for r in reports]
         _sync_table(n, passes, last, orphans, dry_run)
-    if report:
-        console.print(f"report written to {report}")
+    _write_report(report, rows)
     if orphans or not all(r.clean for _, r in last):
         raise typer.Exit(1)
 

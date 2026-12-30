@@ -6,6 +6,7 @@ uv run pytest -m integration tests/test_shared.py
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import httpx
@@ -29,19 +30,32 @@ pytestmark = pytest.mark.integration
 PG = "postgresql://vf:vf@localhost:15432/vf"
 CHROMA = "http://localhost:18100"
 SRC = "chroma://localhost:18100"
-TENANT = "/api/v2/tenants/default_tenant"
+PG_NO_WAIT = PG + "?options=-c%20lock_timeout%3D2000"
 
 
-def make_database(name: str) -> None:
-    r = httpx.post(f"{CHROMA}{TENANT}/databases", json={"name": name})
+def collections_url(database: str, tenant: str = "default_tenant") -> str:
+    return f"{CHROMA}/api/v2/tenants/{tenant}/databases/{database.replace(':', '%3A')}/collections"
+
+
+def make_database(name: str, tenant: str = "default_tenant") -> None:
+    r = httpx.post(f"{CHROMA}/api/v2/tenants", json={"name": tenant})
+    assert r.status_code in (200, 201, 409), r.text
+    r = httpx.post(f"{CHROMA}/api/v2/tenants/{tenant}/databases", json={"name": name})
     assert r.status_code in (200, 201, 409), r.text
 
 
 def make_collection(
-    database: str, name: str, n: int, *, metric: str = "cosine", dim: int = 24, seed: int = 0
+    database: str,
+    name: str,
+    n: int,
+    *,
+    metric: str = "cosine",
+    dim: int = 24,
+    seed: int = 0,
+    tenant: str = "default_tenant",
 ) -> tuple[str, np.ndarray]:
     """A fresh collection with n records. Returns its id and the vectors as written."""
-    base = f"{CHROMA}{TENANT}/databases/{database.replace(':', '%3A')}/collections"
+    base = collections_url(database, tenant)
     with httpx.Client(timeout=60) as http:
         http.delete(f"{base}/{name}")
         r = http.post(base, json={"name": name, "metadata": {"hnsw:space": metric, "owner": "t"}})
@@ -49,12 +63,21 @@ def make_collection(
         cid = r.json()["id"]
         vecs = np.random.default_rng(seed).normal(size=(n, dim)).astype(np.float32)
         if n:
-            add(database, cid, [f"r{i}" for i in range(n)], vecs)
+            add(database, cid, [f"r{i}" for i in range(n)], vecs, tenant=tenant)
     return cid, vecs
 
 
-def add(database: str, cid: str, ids: list[str], vecs, docs=None, metas=None, op="add") -> None:
-    base = f"{CHROMA}{TENANT}/databases/{database.replace(':', '%3A')}/collections"
+def add(
+    database: str,
+    cid: str,
+    ids: list[str],
+    vecs,
+    docs=None,
+    metas=None,
+    op="add",
+    tenant: str = "default_tenant",
+) -> None:
+    base = collections_url(database, tenant)
     body = {
         "ids": ids,
         "embeddings": np.asarray(vecs).tolist(),
@@ -69,7 +92,7 @@ def add(database: str, cid: str, ids: list[str], vecs, docs=None, metas=None, op
 
 
 def remove(database: str, cid: str, ids: list[str]) -> None:
-    base = f"{CHROMA}{TENANT}/databases/{database.replace(':', '%3A')}/collections"
+    base = collections_url(database)
     httpx.post(f"{base}/{cid}/delete", json={"ids": ids}, timeout=60).raise_for_status()
 
 
@@ -143,9 +166,13 @@ def test_two_namespaces_keep_the_same_collection_name_apart(tmp_path, ns):
     assert one.count(spec) == 50
     with pytest.raises(MappingError):
         two.count(spec)  # not created under the other namespace
-    # The source id is taken, so the second namespace cannot reuse it as its own.
-    with pytest.raises(psycopg.errors.UniqueViolation):
-        two.ensure_collection(spec)
+    assert not two.has_collection(spec)
+    # The source's id is taken by the first namespace, so the second copy gets its own.
+    copy(source, two, spec, tmp_path)
+    assert (one.count(spec), two.count(spec)) == (50, 50)
+    assert one._id(spec) != two._id(spec)
+    two.delete(spec, ["r1"])
+    assert (one.count(spec), two.count(spec)) == (50, 49)
 
 
 def test_if_absent_never_overwrites(tmp_path, ns):
@@ -380,28 +407,227 @@ def test_sync_keeps_a_record_written_to_both_after_the_scan(tmp_path, ns):
     assert sink.fetch(spec, ["late"])[0].document == "late"
 
 
+# -- what the review found ----------------------------------------------------------------------
+
+
+def deleting_scan(source, database, cid, victims: list[str], sink=None):
+    """After each page an earlier record is deleted, as a busy application would: from the
+    source, and from the target too when a sink is given."""
+    real = source.scan
+    left = list(victims)
+
+    def scan(spec, cursor, batch_size):
+        batch = real(spec, cursor, batch_size)
+        if left and batch.next_cursor is not None:
+            victim = left.pop(0)
+            remove(database, cid, [victim])
+            if sink:
+                sink.delete(spec, [victim])
+        return batch
+
+    source.scan = scan
+    return left
+
+
+def test_a_delete_during_the_scan_cannot_hide_a_missing_record(tmp_path, ns, pg):
+    """Chroma pages by position. Deleting r0 after page one moves every later record one
+    place down, and page two would start at r11: r10 is never compared."""
+    cid, _ = make_collection("default_database", "sh_shift", 20)
+    source = open_source(SRC)
+    spec = spec_of(source, "sh_shift")
+    sink = open_sink(PG, layout="shared", namespace=ns)
+    copy(source, sink, spec, tmp_path)
+    sink.delete(spec, ["r10"])  # the record the target lost
+
+    left = deleting_scan(source, "default_database", cid, ["r0"], sink)
+    rep = sync_collection(source, sink, spec, batch_size=10)
+    assert left == []
+    assert (rep.missing, rep.repaired) == (1, 1)
+    assert not rep.clean
+    assert sink.fetch(spec, ["r10"]) != []
+    assert clean_passes(pg, ns)[:2] == (0, 1)
+    assert sync_collection(source, sink, spec, batch_size=10).clean
+
+
+def test_a_scan_that_never_settles_is_not_clean_and_deletes_nothing(tmp_path, ns, pg):
+    cid, vecs = make_collection("default_database", "sh_busy", 90)
+    source = open_source(SRC)
+    spec = spec_of(source, "sh_busy")
+    sink = open_sink(PG, layout="shared", namespace=ns)
+    copy(source, sink, spec, tmp_path)
+    sink.repair(spec, [Record("ghost", vecs[0].tolist(), "only in the target", None)], [], None)
+
+    left = deleting_scan(source, "default_database", cid, [f"r{i}" for i in range(40)])
+    rep = sync_collection(source, sink, spec, batch_size=10)
+    assert len(left) == 35  # five scans, each cut short by the first delete
+    assert rep.busy == 1 and not rep.clean
+    assert rep.deleted == 0 and sink.fetch(spec, ["ghost"]) != []
+    assert clean_passes(pg, ns)[0] == 0
+    del source.scan  # the application goes quiet
+    rep = sync_collection(source, sink, spec, batch_size=10)
+    assert (rep.extra, rep.deleted) == (6, 6)  # the ghost and the five deleted records
+    assert sync_collection(source, sink, spec, batch_size=10).clean
+
+
+def test_copy_reads_the_collection_again_when_the_scan_was_disturbed(tmp_path, ns):
+    cid, _ = make_collection("default_database", "sh_copyshift", 45)
+    source = open_source(SRC)
+    spec = spec_of(source, "sh_copyshift")
+    sink = open_sink(PG, layout="shared", namespace=ns)
+    deleting_scan(source, "default_database", cid, ["r3"])
+    copy(source, sink, spec, tmp_path, batch_size=10)
+    del source.scan
+    assert set(sink.ids(spec)) >= {f"r{i}" for i in range(45)} - {"r3"}
+    spec.count = source.count(spec)
+    assert sync_collection(source, sink, spec).extra <= 1  # r3, if it was copied before the delete
+    assert verify_collection(source, sink, spec, sample=5, seed=0).ok
+
+
+def test_opening_the_sink_takes_no_lock_on_a_table_in_use(ns, pg):
+    open_sink(PG, layout="shared", namespace=ns).close()  # the tables exist from here on
+    with psycopg.connect(PG) as reader:
+        reader.execute("SELECT 1 FROM vector_records LIMIT 1")  # an open transaction, reading
+        # ALTER TABLE would wait for the reader and fail on the lock timeout.
+        sink = open_sink(PG_NO_WAIT, layout="shared", namespace=ns)
+        assert sink.status(ns) == []
+        sink.close()
+
+
+def test_copy_and_a_live_writer_do_not_deadlock(tmp_path, ns):
+    """The application counts its write on the collection row, then writes the record. The
+    copy must take the same two locks in the same order."""
+    import threading
+
+    make_collection("default_database", "sh_locks", 30)
+    source = open_source(SRC)
+    spec = spec_of(source, "sh_locks")
+    sink = open_sink(PG, layout="shared", namespace=ns, if_absent=True)
+    sink.ensure_collection(spec)
+    cid = sink._id(spec)
+    records = source.scan(spec, None, 30).records
+    errors: list[Exception] = []
+
+    def copy_batch():
+        try:
+            sink.upsert(spec, records)
+        except Exception as e:  # noqa: BLE001 - the test reports whatever went wrong
+            errors.append(e)
+
+    with psycopg.connect(PG) as app_conn:
+        app_conn.execute(
+            "UPDATE vector_collections SET write_seq = write_seq + 1 WHERE id = %s", (cid,)
+        )
+        writer = threading.Thread(target=copy_batch)
+        writer.start()
+        writer.join(timeout=1.5)
+        assert writer.is_alive()  # waiting for the application, holding no record locks
+        app_conn.execute(
+            """INSERT INTO vector_records
+                 (collection_id, id, embedding, document, content_hash, vector_hash)
+               VALUES (%s, 'r1', %s::vector, 'by the application', '\\x00', '\\x00')""",
+            (cid, "[" + ",".join(["0.5"] * 24) + "]"),
+        )
+        app_conn.commit()
+    writer.join(timeout=10)
+    assert not writer.is_alive() and errors == []
+    assert sink.count(spec) == 30
+    assert sink.fetch(spec, ["r1"])[0].document == "by the application"
+
+
+def test_a_renamed_collection_keeps_its_row(tmp_path, ns, pg):
+    cid, _ = make_collection("default_database", "sh_before", 25)
+    httpx.delete(f"{collections_url('default_database')}/sh_after")
+    source = open_source(SRC)
+    sink = open_sink(PG, layout="shared", namespace=ns)
+    copy(source, sink, spec_of(source, "sh_before"), tmp_path)
+    r = httpx.put(f"{collections_url('default_database')}/{cid}", json={"new_name": "sh_after"})
+    r.raise_for_status()
+
+    renamed = spec_of(source, "sh_after")
+    assert sync_collection(source, sink, renamed).clean
+    assert pg.execute(
+        "SELECT id::text, name FROM vector_collections WHERE org_id = %s", (ns,)
+    ).fetchall() == [(cid, "sh_after")]
+    assert sink.count(renamed) == 25
+
+
+def test_a_dry_run_writes_nothing(ns, pg):
+    make_collection("default_database", "sh_dry", 12)
+    source = open_source(SRC)
+    spec = spec_of(source, "sh_dry")
+    sink = open_sink(PG, layout="shared", namespace=ns)
+    rep = sync_collection(source, sink, spec, repair=False)
+    assert (rep.missing, rep.repaired, rep.clean) == (12, 0, False)
+    assert pg.execute(
+        "SELECT count(*) FROM vector_collections WHERE org_id = %s", (ns,)
+    ).fetchone() == (0,)
+
+
+def test_large_and_small_floats_in_metadata_come_back_as_floats(tmp_path, ns):
+    cid, _ = make_collection("default_database", "sh_floats", 0)
+    meta = {"big": 1e16, "huge": 1.5e300, "tiny": 1e-7, "whole": 2.0, "n": 3, "neg": -4e20}
+    add("default_database", cid, ["f"], np.ones((1, 4), dtype=np.float32), ["d"], [meta])
+    source = open_source(SRC)
+    spec = spec_of(source, "sh_floats")
+    sink = open_sink(PG, layout="shared", namespace=ns)
+    copy(source, sink, spec, tmp_path)
+    got = sink.fetch(spec, ["f"])[0].metadata
+    assert got == meta
+    assert {k: type(v) for k, v in got.items()} == {k: type(v) for k, v in meta.items()}
+    assert sync_collection(source, sink, spec).clean
+    # The table-per-collection layout stores metadata the same way.
+    tables = open_sink(PG, table_prefix=f"fl{ns[2:8]}_")
+    copy(source, tables, spec, tmp_path)
+    assert verify_collection(source, tables, spec, sample=1, seed=0).ok
+
+
+def test_an_extra_is_not_deleted_on_a_stale_look(tmp_path, ns):
+    """Between the look at the source and the delete, someone else wrote to the collection:
+    the delete is refused and the extra is looked up again."""
+    cid, vecs = make_collection("default_database", "sh_extra", 15)
+    source = open_source(SRC)
+    spec = spec_of(source, "sh_extra")
+    sink = open_sink(PG, layout="shared", namespace=ns)
+    copy(source, sink, spec, tmp_path)
+    sink.repair(spec, [Record("ghost", vecs[0].tolist(), "only in the target", None)], [], None)
+
+    real_fetch, calls = source.fetch, []
+
+    def fetch(spec_, ids):
+        got = real_fetch(spec_, ids)
+        if ids == ["ghost"]:
+            calls.append(1)
+            if len(calls) == 1:  # the application writes right after the first look
+                sink.repair(spec, [Record("app", vecs[1].tolist(), "by the app", None)], [], None)
+                add("default_database", cid, ["app"], vecs[1:2], ["by the app"], [None])
+        return got
+
+    source.fetch = fetch
+    rep = sync_collection(source, sink, spec)
+    assert len(calls) == 2
+    assert (rep.extra, rep.deleted, rep.busy) == (1, 1, 0)
+    assert sink.fetch(spec, ["app"]) != [] and sink.fetch(spec, ["ghost"]) == []
+
+
 # -- command line --------------------------------------------------------------------------------
 
 
 def test_cli_all_databases(tmp_path, pg):
     tag = uuid.uuid4().hex[:8]
+    tenant = f"t{tag}"  # a tenant of its own, so the run sees these two databases only
     dbs = [f"db:{tag}a", f"db:{tag}b"]
     for i, db in enumerate(dbs):
-        make_database(db)
-        make_collection(db, "docs", 120 + i, seed=i)
-        make_collection(db, "notes", 30, seed=10 + i)
-    assert set(dbs) <= set(open_source(SRC).list_databases())
+        make_database(db, tenant)
+        make_collection(db, "docs", 120 + i, seed=i, tenant=tenant)
+        make_collection(db, "notes", 30, seed=10 + i, tenant=tenant)
+    assert sorted(open_source(SRC, tenant=tenant).list_databases()) == dbs
 
     run = CliRunner().invoke
-    # --collection keeps the run to this test's collections; other databases on the test
-    # server don't have them and are skipped by name below.
-    common = ["--from", SRC, "--to", PG, "--layout", "shared", "--namespace-strip-prefix", "db:"]
-    for db in dbs:
-        r = run(
-            app,
-            ["copy", *common, "--database", db, "--if-absent", "--state", str(tmp_path / "s.db")],
-        )
-        assert r.exit_code == 0, r.output
+    common = ["--from", SRC, "--to", PG, "--tenant", tenant, "--layout", "shared"]
+    every = [*common, "--all-databases", "--namespace-strip-prefix", "db:"]
+    state = ["--state", str(tmp_path / "s.db")]
+    r = run(app, ["copy", *every, "--if-absent", *state])
+    assert r.exit_code == 0, r.output
     rows = pg.execute(
         """SELECT c.org_id, c.name, count(r.id) FROM vector_collections c
              LEFT JOIN vector_records r ON r.collection_id = c.id
@@ -417,16 +643,26 @@ def test_cli_all_databases(tmp_path, pg):
 
     r = run(app, ["status", "--to", PG, "--namespace", f"{tag}a"])
     assert r.exit_code == 1 and "0 of 2 collection(s) moved" in r.output
-    for db in dbs:
-        r = run(app, ["sync", *common, "--database", db, "--passes", "2"])
-        assert r.exit_code == 0, r.output
-        assert "pass 2: 2 of 2 collection(s) clean" in r.output
-    r = run(app, ["status", "--to", PG, "--namespace", f"{tag}a"])
-    assert r.exit_code == 0 and "2 of 2 collection(s) moved" in r.output
+    report = tmp_path / "sync.json"
+    r = run(app, ["sync", *every, "--passes", "2", "--report", str(report)])
+    assert r.exit_code == 0, r.output
+    assert "pass 2: 4 of 4 collection(s) clean" in r.output
+    rows = json.loads(report.read_text())
+    assert len(rows) == 8 and {row["pass"] for row in rows} == {1, 2}
+    assert {row["source"].rsplit("/", 1)[1] for row in rows} == set(dbs)
+    for ns in (f"{tag}a", f"{tag}b"):
+        r = run(app, ["status", "--to", PG, "--namespace", ns])
+        assert r.exit_code == 0 and "2 of 2 collection(s) moved" in r.output
+    r = run(app, ["verify", *every, "--sample", "5"])
+    assert r.exit_code == 0, r.output
+
+    # Both databases under one namespace would merge their collections: refused.
+    r = run(app, ["sync", *common, "--all-databases", "--namespace", "one"])
+    assert r.exit_code != 0
 
     # A collection dropped in the source and left in the target is reported, not deleted.
-    httpx.delete(f"{CHROMA}{TENANT}/databases/db%3A{tag}a/collections/notes").raise_for_status()
-    r = run(app, ["sync", *common, "--database", dbs[0], "--report", str(tmp_path / "r.json")])
+    httpx.delete(f"{collections_url(dbs[0], tenant)}/notes").raise_for_status()
+    r = run(app, ["sync", *every])
     assert r.exit_code == 1 and f"{tag}a/notes" in r.output
     assert pg.execute(
         "SELECT count(*) FROM vector_collections WHERE org_id = %s", (f"{tag}a",)

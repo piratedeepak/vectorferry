@@ -167,6 +167,9 @@ If your application writes to both stores during the move:
   it (the `write_seq` counter); the page is compared again.
 - A record the target has and the scan did not see is looked up in the source once more
   before it is deleted.
+- Chroma pages by position, so a record deleted during a scan would make the next page
+  skip one. Each page checks that it starts where the last one ended. If it does not, the
+  collection is read again, and nothing is deleted on a scan with gaps.
 
 Vectors are compared by value, to three float32 steps. Chroma returns cosine vectors up to
 one step away from what was written, so a target the application wrote itself would never

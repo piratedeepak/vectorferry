@@ -23,11 +23,11 @@ from typing import Any
 import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
-from psycopg.types.json import Jsonb
 
 from ..core.hashing import content_hash, strip_nul, vector_hash
 from ..core.model import CollectionSpec, Metric, Record
 from ..mapping import MappingError
+from ._pgjson import jsonb
 from .base import Sink
 from .pgvector import _mask, _to_list
 
@@ -85,6 +85,12 @@ _SCHEMA = [
         dirty           boolean NOT NULL DEFAULT false
     )""",
 ]
+_TABLES = [
+    "vector_collections",
+    "vector_records",
+    "vector_migration_state",
+    *[f"vector_records_{i}" for i in range(PARTITIONS)],
+]
 
 
 @dataclass(slots=True)
@@ -126,12 +132,26 @@ class SharedPgvectorSink(Sink):
                     f"install it ({e.diag.message_primary}). Run CREATE EXTENSION vector "
                     "as a superuser first."
                 ) from e
-        with self._conn.transaction():
-            # Several writers may start together; only one creates the tables.
-            self._conn.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK_KEY,))
-            for statement in _SCHEMA:
-                self._conn.execute(statement)
+        if not self._schema_complete():
+            with self._conn.transaction():
+                # Several writers may start together; only one creates the tables.
+                self._conn.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK_KEY,))
+                for statement in _SCHEMA:
+                    self._conn.execute(statement)
         register_vector(self._conn)
+
+    def _schema_complete(self) -> bool:
+        """True when every table is there. The statements in _SCHEMA are safe to repeat, but
+        ALTER TABLE takes an exclusive lock on the records table each time: on a table an
+        application is reading, that makes this tool wait for the application's open
+        transactions and the application's next queries wait for this tool."""
+        with self._conn.transaction():
+            row = self._conn.execute(
+                """SELECT count(*) FROM unnest(%s::text[]) AS t(name)
+                    WHERE to_regclass(name) IS NULL""",
+                (_TABLES,),
+            ).fetchone()
+        return row[0] == 0
 
     def with_namespace(self, namespace: str) -> SharedPgvectorSink:
         """The same connection, writing under another namespace."""
@@ -194,7 +214,7 @@ class SharedPgvectorSink(Sink):
                 rid,
                 np.asarray(r.vector, dtype=np.float32),
                 document,
-                Jsonb(metadata) if metadata else None,
+                jsonb(metadata) if metadata else None,
                 content_hash(rid, document, metadata),
                 vector_hash(r.vector),
             )
@@ -202,6 +222,21 @@ class SharedPgvectorSink(Sink):
 
     def _write(self, cid: uuid.UUID, rows: list[tuple], *, overwrite: bool) -> None:
         """Inside the caller's transaction."""
+        # The collection row first, the records after: the same order as repair() and as an
+        # application that counts its write before making it. Two writers that lock in
+        # opposite orders deadlock.
+        dim = len(rows[0][1])
+        stored = self._conn.execute(
+            """UPDATE vector_collections
+                  SET write_seq = write_seq + 1, dimension = coalesce(dimension, %s)
+                WHERE id = %s RETURNING dimension""",
+            (dim, cid),
+        ).fetchone()
+        if stored and stored[0] != dim:
+            # Raised inside the transaction, so the counter goes back too.
+            raise MappingError(
+                f"the collection holds {stored[0]}-dim vectors, but these records have {dim}"
+            )
         self._conn.execute(
             f"""CREATE TEMP TABLE IF NOT EXISTS {_STAGE} (
                   ord int, id text, embedding vector, document text, metadata jsonb,
@@ -231,18 +266,6 @@ class SharedPgvectorSink(Sink):
                 ON CONFLICT (collection_id, id) {conflict}""",
             (cid,),
         )
-        dim = len(rows[0][1])
-        stored = self._conn.execute(
-            """UPDATE vector_collections
-                  SET write_seq = write_seq + 1, dimension = coalesce(dimension, %s)
-                WHERE id = %s RETURNING dimension""",
-            (dim, cid),
-        ).fetchone()
-        if stored and stored[0] != dim:
-            # Raised inside the transaction, so nothing of this batch stays.
-            raise MappingError(
-                f"the collection holds {stored[0]}-dim vectors, but these records have {dim}"
-            )
 
     # -- Sink ---------------------------------------------------------------------------------
 
@@ -252,16 +275,45 @@ class SharedPgvectorSink(Sink):
                 f"collection {spec.name!r} has {spec.dim} dims; the shared layout keeps the "
                 f"vector inside the row and takes at most {MAX_DIMENSION}"
             )
+        metadata = self._collection_metadata(spec)
+        source_id = self._source_id(spec)
         with self._conn.transaction():
+            # The source's own id for the collection may already be in the table.
+            holder = self._conn.execute(
+                "SELECT org_id, name FROM vector_collections WHERE id = %s FOR UPDATE",
+                (source_id,),
+            ).fetchone()
+            new_id = source_id
+            if holder and holder[0] != self.namespace:
+                # The same source collection, copied under a second namespace. The id is
+                # taken there, so this copy gets one of its own.
+                new_id = uuid.uuid5(source_id, self.namespace)
+            elif holder and holder[1] != spec.name:
+                # Renamed in the source since the last run: the row follows the new name.
+                taken = self._conn.execute(
+                    "SELECT 1 FROM vector_collections WHERE org_id = %s AND name = %s",
+                    (self.namespace, spec.name),
+                ).fetchone()
+                if taken:
+                    raise MappingError(
+                        f"{holder[1]!r} of {self.namespace!r} was renamed to {spec.name!r} in "
+                        "the source, but the target already has another collection of that "
+                        "name"
+                    )
+                self._conn.execute(
+                    "UPDATE vector_collections SET name = %s WHERE id = %s",
+                    (spec.name, source_id),
+                )
+                self._ids.pop(holder[1], None)
             self._conn.execute(
                 """INSERT INTO vector_collections (id, org_id, name, metadata, dimension)
                    VALUES (%s, %s, %s, %s, %s)
-                   ON CONFLICT (org_id, name) DO NOTHING""",
+                   ON CONFLICT DO NOTHING""",
                 (
-                    self._source_id(spec),
+                    new_id,
                     self.namespace,
                     spec.name,
-                    Jsonb(m) if (m := self._collection_metadata(spec)) else None,
+                    jsonb(metadata) if metadata else None,
                     spec.dim or None,
                 ),
             )
@@ -280,6 +332,13 @@ class SharedPgvectorSink(Sink):
                     "UPDATE vector_collections SET dimension = %s WHERE id = %s", (spec.dim, cid)
                 )
         self._ids[spec.name] = cid
+
+    def has_collection(self, spec: CollectionSpec) -> bool:
+        try:
+            self._id(spec)
+        except MappingError:
+            return False
+        return True
 
     def upsert(self, spec: CollectionSpec, records: list[Record]) -> None:
         if not records:

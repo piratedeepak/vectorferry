@@ -1,7 +1,13 @@
+import json
+
 import numpy as np
 import pytest
+import typer
 
-from vectorferry.connectors.chroma import ChromaSource, _metric_of
+from vectorferry.cli import _check_namespaces
+from vectorferry.connectors._pgjson import dumps as pgjson_dumps
+from vectorferry.connectors.base import ScanDisturbed
+from vectorferry.connectors.chroma import ChromaError, ChromaSource, _metric_of
 from vectorferry.core.arrow import from_table, to_table
 from vectorferry.core.distance import distances
 from vectorferry.core.hashing import (
@@ -12,6 +18,7 @@ from vectorferry.core.hashing import (
     vector_hash,
 )
 from vectorferry.core.model import CollectionSpec, Metric, Record
+from vectorferry.engine.scan import stable_pages
 from vectorferry.mapping import MappingError, check_record, index_plan, table_name
 from vectorferry.snapshot import SnapshotSource, export_snapshot
 from vectorferry.verify import verify_collection
@@ -347,3 +354,168 @@ def test_chroma_database_name_is_escaped_in_the_path(monkeypatch):
     monkeypatch.setattr(ChromaSource, "_detect_api", lambda self: "v2")
     src = ChromaSource("http://localhost:1", database="db:one/two")
     assert src._collections_path().endswith("/databases/db%3Aone%2Ftwo/collections")
+
+
+# -- paging by position --------------------------------------------------------------------------
+
+
+class Pages(ChromaSource):
+    """A ChromaSource over a list in memory instead of a server."""
+
+    def __init__(self, ids):
+        self.ids = list(ids)
+        self.api, self.uri, self.tenant, self.database = "v2", "chroma://fake", "t", "d"
+
+    def _call(self, method, path, **kw):
+        if path.endswith("collections_count"):
+            return self.total
+        if path.endswith("/collections"):
+            return self.listed
+        if path.endswith("/count"):
+            return len(self.ids)
+        body = kw["json"]
+        page = self.ids[body["offset"] : body["offset"] + body["limit"]]
+        return {"ids": page, "embeddings": [[0.0]] * len(page)}
+
+
+SPEC = CollectionSpec("c", 1, Metric.L2, extra={"chroma_id": "x"})
+
+
+def read_all(src, batch_size):
+    out, cursor = [], None
+    while True:
+        batch = src.scan(SPEC, cursor, batch_size)
+        out += [r.id for r in batch.records]
+        cursor = batch.next_cursor
+        if cursor is None:
+            return out
+
+
+@pytest.mark.parametrize("n", [0, 1, 9, 10, 11, 30])
+def test_scan_reads_every_record_once(n):
+    ids = [f"r{i}" for i in range(n)]
+    assert read_all(Pages(ids), 10) == ids
+
+
+def test_scan_notices_a_delete_before_its_position():
+    src = Pages([f"r{i}" for i in range(25)])
+    first = src.scan(SPEC, None, 10)
+    src.ids.remove("r0")  # everything moves one place down; r10 would be skipped
+    with pytest.raises(ScanDisturbed):
+        src.scan(SPEC, first.next_cursor, 10)
+
+
+def test_scan_notices_when_the_last_record_read_is_deleted():
+    src = Pages([f"r{i}" for i in range(25)])
+    first = src.scan(SPEC, None, 10)
+    src.ids.remove("r9")
+    with pytest.raises(ScanDisturbed):
+        src.scan(SPEC, first.next_cursor, 10)
+
+
+def test_scan_is_not_disturbed_by_changes_after_its_position():
+    src = Pages([f"r{i}" for i in range(25)])
+    first = src.scan(SPEC, None, 10)
+    src.ids.remove("r20")
+    src.ids.append("new")
+    rest = read_all_from(src, first.next_cursor, 10)
+    assert rest == [f"r{i}" for i in range(10, 25) if i != 20] + ["new"]
+
+
+def read_all_from(src, cursor, batch_size):
+    out = []
+    while cursor is not None:
+        batch = src.scan(SPEC, cursor, batch_size)
+        out += [r.id for r in batch.records]
+        cursor = batch.next_cursor
+    return out
+
+
+def test_scan_accepts_the_cursor_of_an_older_resume_file():
+    src = Pages([f"r{i}" for i in range(25)])
+    assert [r.id for r in src.scan(SPEC, "20", 10).records] == [f"r{i}" for i in range(20, 25)]
+
+
+def test_stable_pages_starts_over_and_gives_up():
+    src = Pages([f"r{i}" for i in range(30)])
+    real, state = src.scan, {"deletes": 1, "restarts": 0}
+
+    def scan(spec, cursor, batch_size):
+        batch = real(spec, cursor, batch_size)
+        if state["deletes"] and cursor is None:
+            state["deletes"] -= 1
+            src.ids.remove("r1")
+        return batch
+
+    src.scan = scan
+    seen: list[str] = []
+
+    def restart():
+        state["restarts"] += 1
+        seen.clear()
+
+    for page in stable_pages(src, SPEC, 10, on_restart=restart):
+        seen += [r.id for r in page]
+    assert state["restarts"] == 1 and seen == [f"r{i}" for i in range(30) if i != 1]
+
+    state["deletes"] = 99
+    src.ids = [f"r{i}" for i in range(300)]
+    real_remove = src.ids.remove
+    src.scan = lambda spec, cursor, batch_size: (
+        real(spec, cursor, batch_size),
+        real_remove(src.ids[0]) if cursor is None else None,
+    )[0]
+    with pytest.raises(ScanDisturbed):
+        for _ in stable_pages(src, SPEC, 10, on_restart=lambda: None, attempts=3):
+            pass
+
+
+def test_a_collection_list_cut_short_is_an_error():
+    src = Pages([])
+    src.listed = [{"id": "a", "name": "one", "dimension": 1, "metadata": None}]
+    src.total = 2
+    with pytest.raises(ChromaError, match="2 collections but listed only 1"):
+        src.list_collections()
+    src.total = 1
+    assert [c.name for c in src.list_collections()] == ["one"]
+
+
+# -- jsonb text ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, text",
+    [
+        (1e16, "10000000000000000.0"),
+        (-4e20, "-400000000000000000000.0"),
+        (1e-7, "0.0000001"),
+        (2.0, "2.0"),
+        (0.5, "0.5"),
+        (3, "3"),
+        (True, "true"),
+        (None, "null"),
+        ('é"x', '"é\\"x"'),
+    ],
+)
+def test_jsonb_text_keeps_the_type(value, text):
+    assert pgjson_dumps(value) == text
+    assert type(json.loads(pgjson_dumps(value))) is type(value)
+
+
+def test_jsonb_text_of_a_dict_and_bad_numbers():
+    assert pgjson_dumps({"a": 1e16, "b": [1, 2.0], "c": {"d": "x"}}) == (
+        '{"a":10000000000000000.0,"b":[1,2.0],"c":{"d":"x"}}'
+    )
+    with pytest.raises(ValueError):
+        pgjson_dumps({"a": float("nan")})
+
+
+# -- namespaces ----------------------------------------------------------------------------------
+
+
+def test_two_databases_cannot_share_a_namespace():
+    _check_namespaces({"org_a": "a", "org_b": "b"})
+    with pytest.raises(typer.BadParameter, match="'org_a', 'a'"):
+        _check_namespaces({"org_a": "a", "a": "a"})
+    with pytest.raises(typer.BadParameter, match="empty namespace"):
+        _check_namespaces({"org_": ""})

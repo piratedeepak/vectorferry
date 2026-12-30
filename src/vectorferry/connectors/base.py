@@ -11,6 +11,11 @@ from abc import ABC, abstractmethod
 from ..core.model import Batch, CollectionSpec, Record
 
 
+class ScanDisturbed(RuntimeError):
+    """The source changed in a way that moved the records under a running scan, so the scan
+    may have skipped some. Raised by sources that page by position; the scan starts over."""
+
+
 class Source(ABC):
     #: A display name with any password removed. Also the key for resume state.
     uri: str
@@ -47,6 +52,10 @@ class Sink(ABC):
     @abstractmethod
     def ensure_collection(self, spec: CollectionSpec) -> None:
         """Create the target collection/table if missing; fail if it exists but is incompatible."""
+
+    def has_collection(self, spec: CollectionSpec) -> bool:
+        """Whether the target for this collection exists yet. Asking must not create it."""
+        return True
 
     @abstractmethod
     def upsert(self, spec: CollectionSpec, records: list[Record]) -> None: ...

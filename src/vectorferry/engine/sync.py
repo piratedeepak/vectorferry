@@ -6,17 +6,21 @@ One pass over a collection:
    checksum, vector by value (see core.hashing). A record that is missing or different is
    written again.
 2. Every id the sink holds that the pass did not see in the source is looked up in the
-   source once more, and deleted only if it is still not there.
+   source once more. If it is there, it is compared like any other record. If it is still
+   not there, it is deleted from the sink.
 
 A pass that found nothing to do is a clean pass. A collection counts as moved after two
 clean passes in a row: on a live source one pass can race a write (it may put back a record
 that was deleted a moment later), and the next pass is what catches that.
 
-Two guards keep a pass from undoing a newer write:
+What keeps a pass from doing harm, or from calling a collection clean when it is not:
 
+* A source that pages by position can skip records when earlier ones are deleted during
+  the scan. Such a scan is detected and read again from the start; if the source will not
+  hold still, nothing is deleted and the pass is not clean.
 * Records about to be written are read from the source again just before the write.
 * Sinks that count their writes (write_version) refuse the repair when someone else wrote
-  to the collection since the page was read. The page is then compared again.
+  to the collection since the page was compared. The page is then compared again.
 """
 
 from __future__ import annotations
@@ -24,11 +28,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from ..connectors.base import Sink, Source
+from ..connectors.base import ScanDisturbed, Sink, Source
 from ..core.hashing import same_record, strip_nul
 from ..core.model import CollectionSpec, Record
 from .copy import with_retries
 from .events import Emit, Event, noop
+from .scan import stable_pages
 
 MAX_LISTED = 1000
 ATTEMPTS = 5
@@ -45,7 +50,7 @@ class SyncReport:
     extra: int = 0  # in the sink, gone from the source
     repaired: int = 0
     deleted: int = 0
-    busy: int = 0  # pages given up on because the collection kept changing
+    busy: int = 0  # pages (or the whole scan) given up on because the data kept changing
     stopped: bool = False
     ids: list[str] = field(default_factory=list)  # first MAX_LISTED ids that needed work
 
@@ -68,65 +73,88 @@ def sync_collection(
     emit: Emit = noop,
     should_stop: Callable[[], bool] = lambda: False,
 ) -> SyncReport:
-    """One pass. repair=False only reports. The pass is recorded by sinks that track passes."""
+    """One pass. repair=False only reports and writes nothing, not even an empty target.
+    The pass is recorded by sinks that track passes."""
     rep = SyncReport(spec.name)
-    sink.ensure_collection(spec)
     total = source.count(spec)
-    seen: set[str] = set()
 
-    def read(what: str, fn):
+    def done(message: str) -> SyncReport:
+        emit(
+            Event(
+                "collection_done",
+                spec.name,
+                rep.checked,
+                total,
+                message,
+                data={"missing": rep.missing, "different": rep.different, "extra": rep.extra},
+            )
+        )
+        return rep
+
+    if repair:
+        sink.ensure_collection(spec)
+    elif not sink.has_collection(spec):
+        rep.source_count = rep.missing = total
+        return done(f"{total} to fix")
+
+    def retry(what: str, fn):
         return with_retries(fn, what=what, collection=spec.name, emit=emit)
 
-    cursor: str | None = None
-    while True:
-        if should_stop():
-            rep.stopped = True
-            break
-        batch = read("read", lambda c=cursor: source.scan(spec, c, batch_size))
-        seen.update(strip_nul(r.id) for r in batch.records)
-        if batch.records:
-            _page(source, sink, spec, batch.records, rep, repair, read)
-            rep.checked += len(batch.records)
+    seen: set[str] = set()
+
+    def start_over() -> None:
+        # Ids collected from a scan with gaps must not decide what gets deleted.
+        seen.clear()
+        rep.checked = 0
+
+    def stop() -> bool:
+        rep.stopped = rep.stopped or should_stop()
+        return rep.stopped
+
+    complete = True
+    try:
+        for records in stable_pages(
+            source, spec, batch_size, on_restart=start_over, emit=emit, should_stop=stop
+        ):
+            seen.update(strip_nul(r.id) for r in records)
+            _page(source, sink, spec, records, rep, repair, retry)
+            rep.checked += len(records)
             emit(Event("batch_done", spec.name, rep.checked, total))
-        cursor = batch.next_cursor
-        if cursor is None:
-            break
+    except ScanDisturbed:
+        # The source would not hold still. What was compared so far is repaired; the rest
+        # waits for the next pass, and nothing is deleted on a scan with gaps.
+        complete = False
+        rep.busy += 1
 
     if not rep.stopped:
-        _extras(source, sink, spec, seen, rep, repair, batch_size, read)
+        if complete:
+            _extras(source, sink, spec, seen, rep, repair, batch_size, retry)
         rep.source_count, rep.sink_count = source.count(spec), sink.count(spec)
         if repair and hasattr(sink, "record_pass"):
             sink.record_pass(spec, rep.source_count, rep.sink_count, rep.diff)
-    emit(
-        Event(
-            "collection_done",
-            spec.name,
-            rep.checked,
-            total,
-            "clean" if rep.clean else f"{rep.diff} to fix",
-            data={"missing": rep.missing, "different": rep.different, "extra": rep.extra},
-        )
-    )
-    return rep
+    return done("clean" if rep.clean else f"{rep.diff} to fix")
 
 
 def _version(sink: Sink, spec: CollectionSpec) -> int | None:
     return sink.write_version(spec) if hasattr(sink, "write_version") else None
 
 
-def _write(sink, spec, records: list[Record], delete_ids: list[str], version) -> bool:
-    if hasattr(sink, "repair"):
-        return sink.repair(spec, records, delete_ids, version)
-    sink.delete(spec, delete_ids)
-    sink.upsert(spec, records)
-    return True
+def _write(sink, spec, records: list[Record], delete_ids: list[str], version, retry) -> bool:
+    def write() -> bool:
+        if hasattr(sink, "repair"):
+            return sink.repair(spec, records, delete_ids, version)
+        sink.delete(spec, delete_ids)
+        sink.upsert(spec, records)
+        return True
+
+    return retry("write", write)
 
 
 def _differences(sink: Sink, spec: CollectionSpec, records: list[Record]):
     got = {r.id: r for r in sink.fetch(spec, [r.id for r in records])}
     missing, different = [], []
     for r in records:
-        other = got.get(strip_nul(r.id))
+        other = got.get(r.id) or got.get(strip_nul(r.id))
         if other is None:
             missing.append(r)
         elif not same_record(other, r):
@@ -134,60 +162,64 @@ def _differences(sink: Sink, spec: CollectionSpec, records: list[Record]):
     return missing, different
 
 
-def _page(source, sink, spec, records: list[Record], rep: SyncReport, repair: bool, read) -> None:
+def _page(source, sink, spec, records: list[Record], rep: SyncReport, repair: bool, retry) -> None:
     counted = False
     for _ in range(ATTEMPTS):
         version = _version(sink, spec)
         missing, different = _differences(sink, spec, records)
+        if not (missing or different):
+            return
+        # The page was read a moment ago and the application may have written since: a
+        # record deleted from both stores looks missing, one updated in both looks
+        # different. Take these records as the source has them now and compare again.
+        ids = [r.id for r in missing + different]
+        fresh = retry("read", lambda i=ids: source.fetch(spec, i))
+        missing, different = _differences(sink, spec, fresh)
         if not counted:
             # Count what the pass found the first time it looked, not once per retry.
             rep.missing += len(missing)
             rep.different += len(different)
-            _list(rep, missing + different)
+            _list(rep, [r.id for r in missing + different])
             counted = True
-        if not (missing or different):
+        if not (missing or different) or not repair:
             return
-        if not repair:
+        if _write(sink, spec, missing + different, [], version, retry):
+            rep.repaired += len(missing) + len(different)
             return
-        # The source may have changed since the page was read: take these records as they
-        # are now. One that is gone by now is left for the extras step.
-        ids = [r.id for r in missing + different]
-        fresh = read("read", lambda i=ids: source.fetch(spec, i))
-        if _write(sink, spec, fresh, [], version):
-            rep.repaired += len(fresh)
-            return
-        records = read("read", lambda i=[r.id for r in records]: source.fetch(spec, i))
+        records = retry("read", lambda i=[r.id for r in records]: source.fetch(spec, i))
     rep.busy += 1
 
 
-def _extras(source, sink, spec, seen: set[str], rep: SyncReport, repair, batch_size, read) -> None:
+def _extras(source, sink, spec, seen: set[str], rep: SyncReport, repair, batch_size, retry) -> None:
     try:
-        version = _version(sink, spec)
         candidates = [i for i in sink.ids(spec) if i not in seen]
     except NotImplementedError:
         return
     for start in range(0, len(candidates), batch_size):
         chunk = candidates[start : start + batch_size]
         for _ in range(ATTEMPTS):
-            # Written to both stores after the scan passed that point: not an extra.
-            alive = {strip_nul(r.id) for r in read("read", lambda c=chunk: source.fetch(spec, c))}
-            gone = [i for i in chunk if i not in alive]
+            version = _version(sink, spec)
+            alive = retry("read", lambda c=chunk: source.fetch(spec, c))
+            if alive:
+                # In the source after all: written to both stores after the scan passed
+                # that point. Not an extra, and compared like any other record.
+                _page(source, sink, spec, alive, rep, repair, retry)
+                version = _version(sink, spec)
+                alive = retry("read", lambda c=chunk: source.fetch(spec, c))
+            here = {strip_nul(r.id) for r in alive}
+            gone = [i for i in chunk if i not in here]
             if not gone:
                 break
-            if not repair or _write(sink, spec, [], gone, version):
+            if not repair or _write(sink, spec, [], gone, version, retry):
                 rep.extra += len(gone)
                 rep.deleted += len(gone) if repair else 0
-                if len(rep.ids) < MAX_LISTED:
-                    rep.ids.extend(gone[: MAX_LISTED - len(rep.ids)])
+                _list(rep, gone)
                 break
-            version = _version(sink, spec)
         else:
             rep.busy += 1
-        # Our own delete moved the counter.
-        version = _version(sink, spec)
 
 
-def _list(rep: SyncReport, records: list[Record]) -> None:
+def _list(rep: SyncReport, ids: list[str]) -> None:
     room = MAX_LISTED - len(rep.ids)
     if room > 0:
-        rep.ids.extend(r.id for r in records[:room])
+        rep.ids.extend(ids[:room])
