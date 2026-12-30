@@ -10,13 +10,14 @@ simple and stable enough to support both families from one tool:
 
 from __future__ import annotations
 
+import json
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from ..core.model import Batch, CollectionSpec, HnswParams, Metric, Record
-from .base import Source
+from .base import ScanDisturbed, Source
 
 _INCLUDE = ["embeddings", "documents", "metadatas"]
 
@@ -33,9 +34,15 @@ class ChromaSource(Source):
         tenant: str = "default_tenant",
         database: str = "default_database",
         token: str | None = None,
+        token_header: str = "Authorization",
         timeout: float = 60.0,
     ) -> None:
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        # Chroma's token auth takes the token as a bearer token or bare in X-Chroma-Token,
+        # whichever the server was configured with.
+        headers = {}
+        if token:
+            bearer = token_header.lower() == "authorization"
+            headers[token_header] = f"Bearer {token}" if bearer else token
         self._http = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
         parts = urlsplit(base_url)
         self.uri = f"chroma://{parts.hostname}:{parts.port or 8000}/{tenant}/{database}"
@@ -56,7 +63,8 @@ class ChromaSource(Source):
 
     def _collections_path(self) -> str:
         if self.api == "v2":
-            return f"/api/v2/tenants/{self.tenant}/databases/{self.database}/collections"
+            database = quote(self.database, safe="")
+            return f"/api/v2/tenants/{self.tenant}/databases/{database}/collections"
         return "/api/v1/collections"
 
     def _call(self, method: str, path: str, **kw: Any) -> Any:
@@ -68,17 +76,40 @@ class ChromaSource(Source):
     def _col(self, spec: CollectionSpec) -> str:
         return f"{self._collections_path()}/{spec.extra['chroma_id']}"
 
+    def list_databases(self, page: int = 500) -> list[str]:
+        """Names of every database of the tenant (API v2 only)."""
+        if self.api != "v2":
+            raise ChromaError("this Chroma server has no databases to list (API v1)")
+        names: list[str] = []
+        while True:
+            rows = self._call(
+                "GET",
+                f"/api/v2/tenants/{self.tenant}/databases",
+                params={"limit": page, "offset": len(names)},
+            )
+            names += [row["name"] for row in rows]
+            if len(rows) < page:
+                return names
+
     # -- Source -------------------------------------------------------------------------------
 
     def list_collections(self) -> list[CollectionSpec]:
         out = []
-        for c in self._call("GET", self._collections_path()):
+        listed = self._call("GET", self._collections_path())
+        if self.api == "v2":
+            # A list cut short by the server would leave collections behind without a word.
+            total = int(self._call("GET", f"{self._collections_path()}_count"))
+            if total > len(listed):
+                raise ChromaError(
+                    f"{self.uri} has {total} collections but listed only {len(listed)}"
+                )
+        for c in listed:
             spec = CollectionSpec(
                 name=c["name"],
                 dim=c.get("dimension") or 0,
                 metric=_metric_of(c),
                 hnsw=_hnsw_of(c),
-                extra={"chroma_id": c["id"]},
+                extra={"chroma_id": c["id"], "metadata": c.get("metadata")},
             )
             spec.count = self.count(spec)
             if not spec.dim and spec.count:
@@ -92,10 +123,23 @@ class ChromaSource(Source):
         return int(self._call("GET", f"{self._col(spec)}/count"))
 
     def scan(self, spec: CollectionSpec, cursor: str | None, batch_size: int) -> Batch:
-        offset = int(cursor or 0)
-        body = {"limit": batch_size, "offset": offset, "include": _INCLUDE}
+        # Chroma pages by position. A record deleted before the current position moves every
+        # later record one place down, and the next page would skip one without a word. So
+        # each page starts one record early and checks that this record is still the last
+        # one of the page before.
+        offset, anchor = _read_cursor(cursor)
+        lead = 1 if anchor is not None and offset > 0 else 0
+        body = {"limit": batch_size + lead, "offset": offset - lead, "include": _INCLUDE}
         records = _records(self._call("POST", f"{self._col(spec)}/get", json=body))
-        nxt = str(offset + len(records)) if len(records) == batch_size else None
+        if lead:
+            if not records or records[0].id != anchor:
+                raise ScanDisturbed(
+                    f"{spec.name}: records before position {offset} were deleted during the scan"
+                )
+            records = records[1:]
+        nxt = None
+        if len(records) == batch_size:
+            nxt = json.dumps([offset + len(records), records[-1].id])
         return Batch(records=records, next_cursor=nxt)
 
     def fetch(self, spec: CollectionSpec, ids: list[str]) -> list[Record]:
@@ -110,6 +154,17 @@ class ChromaSource(Source):
 
     def close(self) -> None:
         self._http.close()
+
+
+def _read_cursor(cursor: str | None) -> tuple[int, str | None]:
+    """A cursor is [position, id of the last record read]. A bare number, which older resume
+    files hold, is a position without that check."""
+    if not cursor:
+        return 0, None
+    value = json.loads(cursor)
+    if isinstance(value, list):
+        return int(value[0]), value[1]
+    return int(value), None
 
 
 def _hnsw_of(c: dict[str, Any]) -> HnswParams:

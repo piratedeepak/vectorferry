@@ -1,9 +1,11 @@
 """Prove a copy is complete and correct.
 
 1. Counts match.
-2. Checksums: every source record exists in the sink with the same checksum. Checksums
-   are recomputed from the data on both sides, never read from the sink's stored column,
-   so corruption on the way in is caught.
+2. Checksums: every source record exists in the sink with the same content checksum (id,
+   document, metadata) and the same vector to three float32 steps. Both are recomputed from
+   the data on both sides, never read from the sink's stored column, so corruption on the
+   way in is caught. The vector is compared by value because a store that keeps vectors
+   normalized (Chroma with cosine) returns them up to one step off what was written.
 3. Similarity measure: for sample queries, the sink's *exact* top-k is re-scored locally
    with the *source's* measure. It must come back in order, and no result the source
    returns may be closer than the sink's k-th exact result. A wrong mapping (say cosine
@@ -28,9 +30,10 @@ import numpy as np
 
 from .connectors.base import Sink, Source
 from .core.distance import distances
-from .core.hashing import record_hash
+from .core.hashing import same_record, strip_nul
 from .core.model import CollectionSpec, Record
 from .engine.events import Emit, Event, noop
+from .engine.scan import stable_pages
 
 MAX_LISTED = 1000
 REL_TOL = 1e-4  # float32 rounding and ties
@@ -98,30 +101,34 @@ def verify_collection(
     reservoir: list[Record] = []
     seen = 0
 
-    cursor: str | None = None
-    while True:
-        batch = source.scan(spec, cursor, batch_size)
-        for r in batch.records:
+    def start_over() -> None:
+        # The source moved under the scan: what was counted so far may have gaps.
+        nonlocal seen
+        seen = 0
+        reservoir.clear()
+        rep.checked = rep.missing_total = rep.mismatched_total = 0
+        rep.missing.clear()
+        rep.mismatched.clear()
+
+    for records in stable_pages(source, spec, batch_size, on_restart=start_over, emit=emit):
+        for r in records:
             seen += 1
             if len(reservoir) < sample:
                 reservoir.append(r)
             elif (j := rng.randrange(seen)) < sample:
                 reservoir[j] = r
-        if checksums and batch.records:
-            got = {r.id: r for r in sink.fetch(spec, [r.id for r in batch.records])}
-            for r in batch.records:
-                other = got.get(r.id)
+        if checksums:
+            got = {r.id: r for r in sink.fetch(spec, [r.id for r in records])}
+            for r in records:
+                other = got.get(r.id) or got.get(strip_nul(r.id))
                 if other is None:
                     rep.missing_total += 1
                     _add(rep.missing, r.id)
-                elif record_hash(other) != record_hash(r):
+                elif not same_record(other, r):
                     rep.mismatched_total += 1
                     _add(rep.mismatched, r.id)
-            rep.checked += len(batch.records)
+            rep.checked += len(records)
             emit(Event("batch_done", spec.name, rep.checked, rep.source_count))
-        cursor = batch.next_cursor
-        if cursor is None:
-            break
 
     if reservoir and k > 0 and rep.sink_count:
         _search_checks(source, sink, spec, reservoir, min(k, rep.sink_count), rep)

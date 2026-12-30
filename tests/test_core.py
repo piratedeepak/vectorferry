@@ -1,11 +1,24 @@
+import json
+
 import numpy as np
 import pytest
+import typer
 
-from vectorferry.connectors.chroma import _metric_of
+from vectorferry.cli import _check_namespaces
+from vectorferry.connectors._pgjson import dumps as pgjson_dumps
+from vectorferry.connectors.base import ScanDisturbed
+from vectorferry.connectors.chroma import ChromaError, ChromaSource, _metric_of
 from vectorferry.core.arrow import from_table, to_table
 from vectorferry.core.distance import distances
-from vectorferry.core.hashing import record_hash
+from vectorferry.core.hashing import (
+    content_hash,
+    record_hash,
+    same_record,
+    same_vector,
+    vector_hash,
+)
 from vectorferry.core.model import CollectionSpec, Metric, Record
+from vectorferry.engine.scan import stable_pages
 from vectorferry.mapping import MappingError, check_record, index_plan, table_name
 from vectorferry.snapshot import SnapshotSource, export_snapshot
 from vectorferry.verify import verify_collection
@@ -254,3 +267,255 @@ def test_snapshot_detects_corrupt_file(tmp_path):
     part.write_bytes(part.read_bytes()[:-10] + b"0123456789")
     with pytest.raises(ValueError, match="corrupt"):
         SnapshotSource(snap.root)
+
+
+# -- two-part checksum ---------------------------------------------------------------------------
+
+# Fixed digests. An application that writes the shared layout itself computes the same two
+# hashes and asserts these same values in its own tests; change one side and a test fails.
+HASH_VECTORS = [
+    (
+        ("a", "hello", {"file_id": "f1", "page": 3, "ok": True, "score": 0.5}),
+        "4aff546b87997558e2865d8952ae12925325b1de69eadf05d827e87e3b05b006",
+    ),
+    (
+        ("b\x00c", "nul\x00inside ünïcödé ✓", {"k\x00": "v\x00"}),
+        "1a26103cf94cc348df381b43c364fae9dc8c5b29aa2c84c1677cb63c360452fc",
+    ),
+    (("c", None, None), "b932ccef12882c927f7084490c93e468130b89e5f0fa556dd6811ce09ab758b7"),
+    (("c", "", {}), "96dc59d52951909ae8968c6f3cdb56337e9f3c0fda0c8131b52464d459edb0f1"),
+]
+
+
+@pytest.mark.parametrize("args, digest", HASH_VECTORS)
+def test_content_hash_fixed_digests(args, digest):
+    assert content_hash(*args).hex() == digest
+
+
+def test_vector_hash_fixed_digest():
+    digest = "650c29c48b7ddc1bdda980dfbc67ff036130e5d6690261312459c9d49d19ed51"
+    assert vector_hash([0.1, -0.25, 3.0, 1e-7]).hex() == digest
+    assert vector_hash(np.asarray([0.1, -0.25, 3.0, 1e-7], dtype=np.float32)).hex() == digest
+
+
+def test_content_hash_ignores_nul_bytes_and_empty_metadata():
+    assert content_hash("a\x00", "d\x00oc", {"k": "v\x00"}) == content_hash("a", "doc", {"k": "v"})
+    assert content_hash("a", "doc", None) == content_hash("a", "doc", {})
+    assert content_hash("a", None, {}) != content_hash("a", "", {})
+
+
+def test_same_vector_allows_float32_steps_only():
+    v = np.random.default_rng(0).normal(size=1536).astype(np.float32)
+    one_step = np.nextafter(v, np.float32(np.inf))
+    assert vector_hash(v) != vector_hash(one_step)
+    assert same_vector(v, one_step)
+    assert same_vector(v, np.nextafter(one_step, np.float32(np.inf)))
+    assert not same_vector(v, v * np.float32(1.00001))
+    assert not same_vector(v, v[:-1])
+    changed = v.copy()
+    changed[7] += np.float32(1e-3)
+    assert not same_vector(v, changed)
+
+
+def test_same_record_is_content_and_vector():
+    a = rec("a", meta={"x": 1})
+    assert same_record(a, rec("a", meta={"x": 1}))
+    assert same_record(rec("a", doc="d\x00"), rec("a", doc="d"))
+    assert not same_record(a, rec("a", meta={"x": 2}))
+    assert not same_record(a, rec("a", v=(0.1, 0.2, 0.4), meta={"x": 1}))
+
+
+# -- chroma auth ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "header, sent",
+    [
+        ("Authorization", "Bearer s3cret"),
+        ("X-Chroma-Token", "s3cret"),
+        ("x-chroma-token", "s3cret"),
+    ],
+)
+def test_chroma_token_header(monkeypatch, header, sent):
+    monkeypatch.setattr(ChromaSource, "_detect_api", lambda self: "v2")
+    src = ChromaSource("http://localhost:1", token="s3cret", token_header=header)
+    assert src._http.headers[header] == sent
+    assert "s3cret" not in src.uri
+
+
+def test_chroma_no_token_sends_no_auth_header(monkeypatch):
+    monkeypatch.setattr(ChromaSource, "_detect_api", lambda self: "v2")
+    src = ChromaSource("http://localhost:1")
+    assert "authorization" not in src._http.headers
+    assert "x-chroma-token" not in src._http.headers
+
+
+def test_chroma_database_name_is_escaped_in_the_path(monkeypatch):
+    monkeypatch.setattr(ChromaSource, "_detect_api", lambda self: "v2")
+    src = ChromaSource("http://localhost:1", database="db:one/two")
+    assert src._collections_path().endswith("/databases/db%3Aone%2Ftwo/collections")
+
+
+# -- paging by position --------------------------------------------------------------------------
+
+
+class Pages(ChromaSource):
+    """A ChromaSource over a list in memory instead of a server."""
+
+    def __init__(self, ids):
+        self.ids = list(ids)
+        self.api, self.uri, self.tenant, self.database = "v2", "chroma://fake", "t", "d"
+
+    def _call(self, method, path, **kw):
+        if path.endswith("collections_count"):
+            return self.total
+        if path.endswith("/collections"):
+            return self.listed
+        if path.endswith("/count"):
+            return len(self.ids)
+        body = kw["json"]
+        page = self.ids[body["offset"] : body["offset"] + body["limit"]]
+        return {"ids": page, "embeddings": [[0.0]] * len(page)}
+
+
+SPEC = CollectionSpec("c", 1, Metric.L2, extra={"chroma_id": "x"})
+
+
+def read_all(src, batch_size):
+    out, cursor = [], None
+    while True:
+        batch = src.scan(SPEC, cursor, batch_size)
+        out += [r.id for r in batch.records]
+        cursor = batch.next_cursor
+        if cursor is None:
+            return out
+
+
+@pytest.mark.parametrize("n", [0, 1, 9, 10, 11, 30])
+def test_scan_reads_every_record_once(n):
+    ids = [f"r{i}" for i in range(n)]
+    assert read_all(Pages(ids), 10) == ids
+
+
+def test_scan_notices_a_delete_before_its_position():
+    src = Pages([f"r{i}" for i in range(25)])
+    first = src.scan(SPEC, None, 10)
+    src.ids.remove("r0")  # everything moves one place down; r10 would be skipped
+    with pytest.raises(ScanDisturbed):
+        src.scan(SPEC, first.next_cursor, 10)
+
+
+def test_scan_notices_when_the_last_record_read_is_deleted():
+    src = Pages([f"r{i}" for i in range(25)])
+    first = src.scan(SPEC, None, 10)
+    src.ids.remove("r9")
+    with pytest.raises(ScanDisturbed):
+        src.scan(SPEC, first.next_cursor, 10)
+
+
+def test_scan_is_not_disturbed_by_changes_after_its_position():
+    src = Pages([f"r{i}" for i in range(25)])
+    first = src.scan(SPEC, None, 10)
+    src.ids.remove("r20")
+    src.ids.append("new")
+    rest = read_all_from(src, first.next_cursor, 10)
+    assert rest == [f"r{i}" for i in range(10, 25) if i != 20] + ["new"]
+
+
+def read_all_from(src, cursor, batch_size):
+    out = []
+    while cursor is not None:
+        batch = src.scan(SPEC, cursor, batch_size)
+        out += [r.id for r in batch.records]
+        cursor = batch.next_cursor
+    return out
+
+
+def test_scan_accepts_the_cursor_of_an_older_resume_file():
+    src = Pages([f"r{i}" for i in range(25)])
+    assert [r.id for r in src.scan(SPEC, "20", 10).records] == [f"r{i}" for i in range(20, 25)]
+
+
+def test_stable_pages_starts_over_and_gives_up():
+    src = Pages([f"r{i}" for i in range(30)])
+    real, state = src.scan, {"deletes": 1, "restarts": 0}
+
+    def scan(spec, cursor, batch_size):
+        batch = real(spec, cursor, batch_size)
+        if state["deletes"] and cursor is None:
+            state["deletes"] -= 1
+            src.ids.remove("r1")
+        return batch
+
+    src.scan = scan
+    seen: list[str] = []
+
+    def restart():
+        state["restarts"] += 1
+        seen.clear()
+
+    for page in stable_pages(src, SPEC, 10, on_restart=restart):
+        seen += [r.id for r in page]
+    assert state["restarts"] == 1 and seen == [f"r{i}" for i in range(30) if i != 1]
+
+    state["deletes"] = 99
+    src.ids = [f"r{i}" for i in range(300)]
+    real_remove = src.ids.remove
+    src.scan = lambda spec, cursor, batch_size: (
+        real(spec, cursor, batch_size),
+        real_remove(src.ids[0]) if cursor is None else None,
+    )[0]
+    with pytest.raises(ScanDisturbed):
+        for _ in stable_pages(src, SPEC, 10, on_restart=lambda: None, attempts=3):
+            pass
+
+
+def test_a_collection_list_cut_short_is_an_error():
+    src = Pages([])
+    src.listed = [{"id": "a", "name": "one", "dimension": 1, "metadata": None}]
+    src.total = 2
+    with pytest.raises(ChromaError, match="2 collections but listed only 1"):
+        src.list_collections()
+    src.total = 1
+    assert [c.name for c in src.list_collections()] == ["one"]
+
+
+# -- jsonb text ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, text",
+    [
+        (1e16, "10000000000000000.0"),
+        (-4e20, "-400000000000000000000.0"),
+        (1e-7, "0.0000001"),
+        (2.0, "2.0"),
+        (0.5, "0.5"),
+        (3, "3"),
+        (True, "true"),
+        (None, "null"),
+        ('é"x', '"é\\"x"'),
+    ],
+)
+def test_jsonb_text_keeps_the_type(value, text):
+    assert pgjson_dumps(value) == text
+    assert type(json.loads(pgjson_dumps(value))) is type(value)
+
+
+def test_jsonb_text_of_a_dict_and_bad_numbers():
+    assert pgjson_dumps({"a": 1e16, "b": [1, 2.0], "c": {"d": "x"}}) == (
+        '{"a":10000000000000000.0,"b":[1,2.0],"c":{"d":"x"}}'
+    )
+    with pytest.raises(ValueError):
+        pgjson_dumps({"a": float("nan")})
+
+
+# -- namespaces ----------------------------------------------------------------------------------
+
+
+def test_two_databases_cannot_share_a_namespace():
+    _check_namespaces({"org_a": "a", "org_b": "b"})
+    with pytest.raises(typer.BadParameter, match="'org_a', 'a'"):
+        _check_namespaces({"org_a": "a", "a": "a"})
+    with pytest.raises(typer.BadParameter, match="empty namespace"):
+        _check_namespaces({"org_": ""})

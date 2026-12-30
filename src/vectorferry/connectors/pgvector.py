@@ -13,11 +13,11 @@ import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
 from psycopg import sql
-from psycopg.types.json import Jsonb
 
 from ..core.hashing import record_hash
 from ..core.model import CollectionSpec, Record
 from ..mapping import IndexPlan, MappingError, check_record, index_plan, table_name
+from ._pgjson import jsonb
 from .base import Sink
 
 _STAGE = "_vf_stage"
@@ -109,6 +109,13 @@ class PgvectorSink(Sink):
                 )
             )
 
+    def has_collection(self, spec: CollectionSpec) -> bool:
+        with self._conn.transaction():
+            row = self._conn.execute(
+                "SELECT to_regclass(%s) IS NOT NULL", (f'"{self.schema}"."{self.table(spec)}"',)
+            ).fetchone()
+        return bool(row[0])
+
     def upsert(self, spec: CollectionSpec, records: list[Record]) -> None:
         if not records:
             return
@@ -134,7 +141,7 @@ class PgvectorSink(Sink):
                                 r.id,
                                 np.asarray(r.vector, dtype=np.float32),
                                 r.document,
-                                Jsonb(r.metadata or {}),
+                                jsonb(r.metadata or {}),
                                 record_hash(r),
                             )
                         )
@@ -234,6 +241,13 @@ class PgvectorSink(Sink):
                     t=self._ident(spec), expr=expr, op=sql.SQL(plan.operator), param=param
                 ),
                 (np.asarray(vector, dtype=np.float32), k),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def ids(self, spec: CollectionSpec) -> list[str]:
+        with self._conn.transaction():
+            rows = self._conn.execute(
+                sql.SQL("SELECT id FROM {t}").format(t=self._ident(spec))
             ).fetchall()
         return [r[0] for r in rows]
 
