@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question
+    url: https://github.com/piratedeepak/vectorferry/discussions
+    about: How to use vf, or whether it fits your move
+  - name: Security problem
+    url: https://github.com/piratedeepak/vectorferry/security/advisories/new
+    about: Report it privately

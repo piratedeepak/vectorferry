@@ -1,5 +1,9 @@
 # vectorferry
 
+[![ci](https://github.com/piratedeepak/vectorferry/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/piratedeepak/vectorferry/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
+
 Move your vectors from ChromaDB to Postgres + pgvector, and **prove they arrived intact**.
 
 Stuck on an old Chroma version because upgrading means a risky backup and restore? Want
@@ -17,6 +21,31 @@ collection   counts          checksums  similarity measure  index recall@10  sou
 docs_cosine  60000 = 60000   60000 ok   ok (100 queries)    0.996            0.974             OK
 ```
 
+## Try it in two minutes
+
+You need Docker and [uv](https://docs.astral.sh/uv/). This starts a Chroma and a Postgres
+with pgvector on your machine, fills Chroma with 15,000 made-up records, and moves them.
+
+```bash
+git clone https://github.com/piratedeepak/vectorferry && cd vectorferry
+docker compose -f tests/compose.yml up -d chroma-10 pgvector
+uv run python tests/seed.py http://localhost:18100 --n 5000 --dim 64
+uv run vf copy --from chroma://localhost:18100 --to postgresql://vf:vf@localhost:15432/vf
+```
+
+On a laptop the copy and the verification together take about ten seconds:
+
+```
+copied 3 collection(s) into postgresql://vf:***@localhost:15432/vf
+
+collection   counts       checksums  similarity measure  index recall@10  source agreement  result
+docs_cosine  5000 = 5000  5000 ok    ok (100 queries)    0.998            0.985             OK
+docs_l2      5000 = 5000  5000 ok    ok (100 queries)    0.996            0.983             OK
+docs_ip      5000 = 5000  5000 ok    ok (100 queries)    0.994            0.987             OK
+```
+
+`docker compose -f tests/compose.yml down -v` removes it all again.
+
 ## Works with
 
 | Source | Versions |
@@ -28,14 +57,20 @@ docs_cosine  60000 = 60000   60000 ok   ok (100 queries)    0.996            0.9
 |---|---|
 | Postgres + pgvector | any pgvector with HNSW (0.5+) |
 
-The phase 1 scope is Chroma → pgvector. pgvector → Chroma, Chroma → Chroma upgrades,
-Qdrant and others come next. Each one is a single connector file.
+Today that is Chroma → pgvector. What comes next is in the [roadmap](#roadmap). Each new
+database is one connector file, and [CONTRIBUTING.md](CONTRIBUTING.md) shows how to write
+one.
 
 ## Install
 
+vectorferry is not on PyPI yet. Install it from GitHub:
+
+```bash
+uv tool install git+https://github.com/piratedeepak/vectorferry        # or: pipx install git+https://github.com/piratedeepak/vectorferry
+vf --help
 ```
-pip install vectorferry        # or: uv tool install vectorferry
-```
+
+It needs Python 3.11 or newer.
 
 ## Use
 
@@ -92,7 +127,22 @@ comparison mixes their errors together. In testing, Chroma 0.4's defaults found 
 of the true l2 neighbours. The "source agreement" column shows that number for
 information.
 
-## Develop
+## Roadmap
+
+Open an issue if you need one of these, or want to build it. Saying which database and
+version you run helps decide the order.
+
+- [ ] pgvector → Chroma, for moving back or for a second copy
+- [ ] Chroma → Chroma, to get off 0.4 or 0.5 without a backup and restore
+- [ ] Qdrant as a source and as a target
+- [ ] `vf sync`: keep the target up to date while the source still takes writes (in review, [#1](https://github.com/piratedeepak/vectorferry/pull/1))
+- [ ] A release on PyPI
+
+## Contributing
+
+Bug reports with the command you ran and the versions on both sides are the most useful
+thing you can send. Code is welcome too: [CONTRIBUTING.md](CONTRIBUTING.md) has the set-up,
+the test stack and a walk through writing a connector.
 
 ```bash
 uv sync
@@ -100,6 +150,9 @@ uv run pytest                                  # unit tests
 docker compose -f tests/compose.yml up -d      # Chroma 0.4 / 0.6 / 1.0 + pgvector
 uv run pytest -m integration
 ```
+
+Questions go in [Discussions](https://github.com/piratedeepak/vectorferry/discussions). Security problems go through the
+[private report form](https://github.com/piratedeepak/vectorferry/security/advisories/new), see [SECURITY.md](SECURITY.md).
 
 ## License
 
