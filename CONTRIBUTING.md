@@ -47,7 +47,7 @@ CI runs both on every pull request.
 |---|---|
 | `src/vectorferry/core/` | The record model, the checksum, distance functions, the Parquet format |
 | `src/vectorferry/connectors/` | One file per database. `base.py` has the two interfaces |
-| `src/vectorferry/engine/` | The copy loop, resume state, progress events |
+| `src/vectorferry/engine/` | The copy loop, the sync pass, resume state, progress events |
 | `src/vectorferry/verify.py` | The four checks that run after a copy |
 | `src/vectorferry/mapping.py` | How a collection lands in pgvector: table name, index, limits |
 | `src/vectorferry/cli.py` | The `vf` commands |
@@ -71,12 +71,16 @@ class MySource(Source):
 ```
 
 A `Sink` has eight: `target`, `ensure_collection`, `upsert`, `delete`, `finalize`, `count`,
-`fetch` and `query`. `connectors/pgvector.py` is the one to read first.
+`fetch` and `query`. `connectors/pgvector.py` is the one to read first. For `vf sync` a sink
+also needs `ids` and `has_collection`.
 
 Things that have to hold for the engine to stay correct:
 
 - `scan` returns the same records in the same order when called twice with the same cursor
   on data that did not change. Resume depends on it.
+- If the database pages by position, a delete moves every later record and the next page
+  skips one. Raise `ScanDisturbed` when that happened and the engine reads the collection
+  again. `ChromaSource.scan` shows one way to notice.
 - `upsert` can be repeated. After a crash the engine writes the last batch again.
 - `fetch` returns vectors as the database stores them, without rounding or normalizing.
   Verification re-hashes what comes back.

@@ -197,7 +197,9 @@ version you run helps decide the order.
 - [ ] pgvector → Chroma, for moving back or for a second copy
 - [ ] Chroma → Chroma, to get off 0.4 or 0.5 without a backup and restore
 - [ ] Qdrant as a source and as a target
-- [ ] `vf sync`: keep the target up to date while the source still takes writes (in review, [#1](https://github.com/piratedeepak/vectorferry/pull/1))
+- [x] `vf sync`: keep the target up to date while the source still takes writes
+- [ ] `vf sync` in the other direction, target back to source
+- [ ] A web page that shows the progress of a move
 - [ ] A release on PyPI
 
 ## Contributing
