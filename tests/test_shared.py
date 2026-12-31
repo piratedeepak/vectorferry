@@ -7,6 +7,7 @@ uv run pytest -m integration tests/test_shared.py
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
 import httpx
@@ -612,6 +613,13 @@ def test_an_extra_is_not_deleted_on_a_stale_look(tmp_path, ns):
 # -- command line --------------------------------------------------------------------------------
 
 
+def _plain(output: str) -> str:
+    """An error message as its words: on CI the terminal has colour, and the
+    colour codes and the frame around the message split the text."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", text).split())
+
+
 def test_cli_all_databases(tmp_path, pg):
     tag = uuid.uuid4().hex[:8]
     tenant = f"t{tag}"  # a tenant of its own, so the run sees these two databases only
@@ -642,17 +650,17 @@ def test_cli_all_databases(tmp_path, pg):
     ]
 
     r = run(app, ["status", "--to", PG, "--namespace", f"{tag}a"])
-    assert r.exit_code == 1 and "0 of 2 collection(s) moved" in r.output
+    assert r.exit_code == 1 and "0 of 2 collection(s) moved" in _plain(r.output)
     report = tmp_path / "sync.json"
     r = run(app, ["sync", *every, "--passes", "2", "--report", str(report)])
     assert r.exit_code == 0, r.output
-    assert "pass 2: 4 of 4 collection(s) clean" in r.output
+    assert "pass 2: 4 of 4 collection(s) clean" in _plain(r.output)
     rows = json.loads(report.read_text())
     assert len(rows) == 8 and {row["pass"] for row in rows} == {1, 2}
     assert {row["source"].rsplit("/", 1)[1] for row in rows} == set(dbs)
     for ns in (f"{tag}a", f"{tag}b"):
         r = run(app, ["status", "--to", PG, "--namespace", ns])
-        assert r.exit_code == 0 and "2 of 2 collection(s) moved" in r.output
+        assert r.exit_code == 0 and "2 of 2 collection(s) moved" in _plain(r.output)
     r = run(app, ["verify", *every, "--sample", "5"])
     assert r.exit_code == 0, r.output
 
@@ -663,7 +671,7 @@ def test_cli_all_databases(tmp_path, pg):
     # A collection dropped in the source and left in the target is reported, not deleted.
     httpx.delete(f"{collections_url(dbs[0], tenant)}/notes").raise_for_status()
     r = run(app, ["sync", *every])
-    assert r.exit_code == 1 and f"{tag}a/notes" in r.output
+    assert r.exit_code == 1 and f"{tag}a/notes" in _plain(r.output)
     assert pg.execute(
         "SELECT count(*) FROM vector_collections WHERE org_id = %s", (f"{tag}a",)
     ).fetchone() == (2,)
@@ -671,4 +679,4 @@ def test_cli_all_databases(tmp_path, pg):
 
 def test_cli_refuses_all_databases_with_one_table_per_collection():
     r = CliRunner().invoke(app, ["copy", "--from", SRC, "--to", PG, "--all-databases"])
-    assert r.exit_code != 0 and "--layout shared" in r.output
+    assert r.exit_code == 2 and "--all-databases needs --layout shared" in _plain(r.output)
